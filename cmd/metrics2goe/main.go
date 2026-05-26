@@ -1,8 +1,10 @@
 package main
 
 import (
+	"crypto/rand"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -14,17 +16,22 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+var LOGFILENAME string = "metrics2goe.log"
+
 // var possibleEffects []int64 = {6*230, 6*3*230, 8*}
 type config struct {
-	VMURL       string  `yaml:"VMURL"`
-	GoEURL      string  `yaml:"GoeURL"`
-	GoEAPIkey   string  `yaml:"GoeAPIkey"`
-	SellPrice   float64 `yaml:"sellprice"`
-	HouseSOCMin int64   `yaml:"housesocmin"`
-	CarSOCMax   int64   `yaml:"carsocmax"`
-	once        sync.Once
-	httpClient  *http.Client
-	// resultingEffect is the sum of the effect as has been passed so far
+	VMURL         string        `yaml:"VMURL"`
+	GoEURL        string        `yaml:"GoeURL"`
+	GoEAPIkey     string        `yaml:"GoeAPIkey"`
+	SellPrice     float64       `yaml:"sellprice"`
+	HouseSOCMin   int64         `yaml:"housesocmin"`
+	HouseSOCPause time.Duration `yaml:"housesocpause"`
+	CarSOCMax     int64         `yaml:"carsocmax"`
+	CarSOCPause   time.Duration `yaml:"carsocpause"`
+	Interval      time.Duration `yaml:"interval"`
+	once          sync.Once
+	httpClient    *http.Client
+	logger        *log.Logger
 }
 
 type metrics struct {
@@ -35,6 +42,107 @@ type metrics struct {
 	housesoc  int64
 	grid      int64
 	sellprice float64
+}
+
+type rotatingWriter struct {
+	current          io.WriteCloser
+	currentTimeStamp time.Time
+	mutex            sync.Mutex
+}
+
+func findName(s string) string {
+
+	return s
+}
+
+func (r *rotatingWriter) rotate() error {
+	newName := fmt.Sprintf("%s.%s", LOGFILENAME, rand.Text())
+
+	r.currentTimeStamp = time.Now()
+
+	if r.current != nil {
+		// We already have a writer
+
+		err := r.current.Close()
+		if err != nil {
+			return err
+		}
+
+		yesterday := time.Now().AddDate(0, 0, -1).Format(time.DateOnly)
+		err = os.Rename(LOGFILENAME, fmt.Sprintf("%s.%s", LOGFILENAME, yesterday))
+
+		if err != nil {
+			return err
+		}
+
+		f, err := os.Create(newName)
+		if err != nil {
+			return fmt.Errorf("couldn't create new file %s for rotation: %w", newName, err)
+		}
+
+		r.current = f
+
+		return os.Rename(newName, LOGFILENAME)
+	}
+
+	// No writer yet
+
+	// Check if the file exists before we do anything
+	st, err := os.Stat(LOGFILENAME)
+
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("error while stating %s: %w", LOGFILENAME, err)
+	}
+
+	if err == nil && st.ModTime().Format(time.DateOnly) == time.Now().Format(time.DateOnly) {
+		// File exists and is newish, continue writing to it
+
+		f, err := os.OpenFile(LOGFILENAME, os.O_APPEND|os.O_WRONLY, 0644)
+		if err != nil {
+			return fmt.Errorf("couldn't create new file %s for rotation: %w", newName, err)
+		}
+
+		r.current = f
+		return nil
+	}
+
+	if err == nil {
+		// File exist and is older, needs moving out of the way
+
+		nameForPrevious := findName(fmt.Sprint("%s.%s", LOGFILENAME, time.Now().Format(time.DateOnly)))
+		err = os.Rename(LOGFILENAME, nameForPrevious)
+		if err != nil {
+			return fmt.Errorf("error while renaming logfile %s -> %s: %w", LOGFILENAME, nameForPrevious, err)
+		}
+
+	}
+
+	f, err := os.Create(newName)
+	if err != nil {
+		return fmt.Errorf("couldn't create new file %s for rotation: %w", newName, err)
+	}
+
+	r.current = f
+
+	return os.Rename(newName, LOGFILENAME)
+
+}
+
+func (r *rotatingWriter) Write(p []byte) (n int, err error) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+
+	if r.current != nil && time.Now().Format(time.DateOnly) == r.currentTimeStamp.Format(time.DateOnly) {
+		return r.current.Write(p)
+
+	}
+
+	err = r.rotate()
+	if err != nil {
+		return 0, err
+	}
+
+	return r.current.Write(p)
 }
 
 func readConfig() *config {
@@ -163,7 +271,7 @@ func (c *config) setCharge(charge, pv int64) error {
 		url.QueryEscape(
 			fmt.Sprintf("{\"pGrid\": %d, \"pPv\": %d, \"pAkku\": 0}", charge, pv)))
 
-	fmt.Printf("{\"pGrid\": %d, \"pPv\": %d}\n", charge, pv)
+	c.logger.Printf("Setting charge: {\"pGrid\": %d, \"pPv\": %d}\n", charge, pv)
 
 	req, err := http.NewRequest("GET", goURL, nil)
 	req.Header.Add("Authorization", "Bearer "+c.GoEAPIkey)
@@ -172,16 +280,16 @@ func (c *config) setCharge(charge, pv int64) error {
 		return fmt.Errorf("making of request failed: %v")
 	}
 
-	fmt.Printf("Calling %s\n", goURL)
+	c.logger.Printf("Calling %s\n", goURL)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("executing of request failed: %v", err)
 	}
 
-	fmt.Printf("Response: %d\n", resp.StatusCode)
+	c.logger.Printf("Response: %d\n", resp.StatusCode)
 	r, err := io.ReadAll(resp.Body)
-	fmt.Printf("\nResponse body was %s\n\n", string(r))
+	c.logger.Printf("\nResponse body was %s\n\n", string(r))
 
 	if resp.StatusCode > 299 {
 		return fmt.Errorf("unexpected status code from setting ids: %d",
@@ -193,6 +301,8 @@ func (c *config) setCharge(charge, pv int64) error {
 
 func main() {
 	c := readConfig()
+	c.logger = log.New(&rotatingWriter{}, "", log.LstdFlags)
+	c.logger.Printf("metrics2goe starting")
 
 	m := &metrics{}
 
@@ -203,32 +313,20 @@ func main() {
 	}
 
 	go func() {
-		var passZero int
-
 		for {
-			time.Sleep(5 * time.Second)
-
-			if passZero > 0 {
-				// After each change, wait some time so that it have time to
-				// be reflected in metrics
-
-				fmt.Printf("Doing setCharge 0 to keep current values\n")
-				err = c.setCharge(0, m.solar)
-
-				if err != nil {
-					fmt.Printf("setCharge failed: %v", err)
-				}
-				passZero--
-				continue
-			}
+			time.Sleep(c.Interval)
 
 			if m.housesoc < c.HouseSOCMin {
-				fmt.Printf("Skipping because house SOC too low: (%d < %d)\n", m.housesoc, c.HouseSOCMin)
+				c.logger.Printf("House SOC too low, will pause for a while (%d < %d)\n", m.housesoc, c.HouseSOCMin)
+				time.Sleep(c.HouseSOCPause)
+
 				continue
 			}
 
 			if m.carsoc > c.CarSOCMax {
-				fmt.Printf("Skipping because car SOC too high: (%d > %d)\n", m.carsoc, c.CarSOCMax)
+				c.logger.Printf("Car SOC too high, will pause for a while (%d > %d)\n", m.carsoc, c.CarSOCMax)
+				time.Sleep(c.CarSOCPause)
+
 				continue
 			}
 
@@ -238,7 +336,7 @@ func main() {
 
 			if m.sellprice > c.SellPrice {
 				// Don't charge if we could sell with good profit
-				fmt.Printf("Skipping because expensive, export: %d, Solar production: %d price: %g\n", m.grid, m.solar, m.sellprice)
+				c.logger.Printf("Skipping because expensive, export: %d, Solar production: %d price: %g\n", m.grid, m.solar, m.sellprice)
 				continue
 			}
 
@@ -250,21 +348,12 @@ func main() {
 			nonChargingLoad := m.load - activeCharge
 			remainingEffect := m.solar - nonChargingLoad - activeCharge
 
-			// if passCharge < -750 {
-			// 	fmt.Printf("Skipping because we're interferring with battery: grid %d, Solar production: %d price: %g battery: %d\n",
-			// 		m.grid, m.solar, m.sellprice, m.battery)
-			// 	continue
-			// }
-
-			// After this, don't do anything for a while
-			// passZero = 15
-
-			fmt.Printf("Passing along grid export: %d, Solar production: %d, price: %g, battery: %d, activeCharge: %d, nonCharging %d, remainingEffect %d\n",
+			c.logger.Printf("Passing along grid export: %d, Solar production: %d, price: %g, battery: %d, activeCharge: %d, nonCharging %d, remainingEffect %d\n",
 				m.grid, m.solar, m.sellprice, m.battery, activeCharge, nonChargingLoad, remainingEffect)
 			err = c.setCharge(-remainingEffect, m.solar)
 
 			if err != nil {
-				fmt.Printf("setCharge failed: %v\n", err)
+				c.logger.Printf("setCharge failed: %v\n", err)
 			}
 		}
 	}()
@@ -274,7 +363,7 @@ func main() {
 		err := c.getMetrics(m)
 
 		if err != nil {
-			fmt.Printf("error while getting metrics: %v\n", err)
+			c.logger.Printf("error while getting metrics: %v\n", err)
 		}
 	}
 }
