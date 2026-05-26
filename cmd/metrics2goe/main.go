@@ -14,6 +14,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// var possibleEffects []int64 = {6*230, 6*3*230, 8*}
 type config struct {
 	VMURL       string  `yaml:"VMURL"`
 	GoEURL      string  `yaml:"GoeURL"`
@@ -23,6 +24,7 @@ type config struct {
 	CarSOCMax   int64   `yaml:"carsocmax"`
 	once        sync.Once
 	httpClient  *http.Client
+	// resultingEffect is the sum of the effect as has been passed so far
 }
 
 type metrics struct {
@@ -51,7 +53,7 @@ func readConfig() *config {
 	return &c
 }
 
-func getMetrics(c *config, m *metrics) error {
+func (c *config) getMetrics(m *metrics) error {
 
 	c.once.Do(func() {
 		c.httpClient = &http.Client{}
@@ -118,7 +120,40 @@ func getMetrics(c *config, m *metrics) error {
 	return nil
 }
 
-func setCharge(c *config, charge, pv int64) error {
+func (c *config) getCurrentCharge() (int64, error) {
+
+	c.once.Do(func() {
+		c.httpClient = &http.Client{}
+	})
+
+	goURL := fmt.Sprintf("%sapi/status?filter=nrg", c.GoEURL)
+
+	req, err := http.NewRequest("GET", goURL, nil)
+	req.Header.Add("Authorization", "Bearer "+c.GoEAPIkey)
+
+	if err != nil {
+		return 0, fmt.Errorf("making of request failed: %v")
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("executing of request failed: %v", err)
+	}
+
+	if resp.StatusCode > 299 {
+		return 0, fmt.Errorf("unexpected status code from setting ids: %d",
+			resp.StatusCode)
+	}
+
+	jsonResponse, err := io.ReadAll(resp.Body)
+
+	v := gjson.Get(string(jsonResponse), "nrg").Array()
+	x := v[11]
+
+	return x.Int(), nil
+}
+
+func (c *config) setCharge(charge, pv int64) error {
 
 	c.once.Do(func() {
 		c.httpClient = &http.Client{}
@@ -126,7 +161,9 @@ func setCharge(c *config, charge, pv int64) error {
 
 	goURL := fmt.Sprintf("%sapi/set?ids=%s", c.GoEURL,
 		url.QueryEscape(
-			fmt.Sprintf("{\"pGrid\": %d, \"pPv\": %d}", charge, pv)))
+			fmt.Sprintf("{\"pGrid\": %d, \"pPv\": %d, \"pAkku\": 0}", charge, pv)))
+
+	fmt.Printf("{\"pGrid\": %d, \"pPv\": %d}\n", charge, pv)
 
 	req, err := http.NewRequest("GET", goURL, nil)
 	req.Header.Add("Authorization", "Bearer "+c.GoEAPIkey)
@@ -135,15 +172,22 @@ func setCharge(c *config, charge, pv int64) error {
 		return fmt.Errorf("making of request failed: %v")
 	}
 
+	fmt.Printf("Calling %s\n", goURL)
+
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("executing of request failed: %v", err)
 	}
 
+	fmt.Printf("Response: %d\n", resp.StatusCode)
+	r, err := io.ReadAll(resp.Body)
+	fmt.Printf("\nResponse body was %s\n\n", string(r))
+
 	if resp.StatusCode > 299 {
 		return fmt.Errorf("unexpected status code from setting ids: %d",
 			resp.StatusCode)
 	}
+
 	return nil
 }
 
@@ -152,9 +196,9 @@ func main() {
 
 	m := &metrics{}
 
-	err := getMetrics(c, m)
+	err := c.getMetrics(m)
 	for err != nil {
-		err = getMetrics(c, m)
+		err = c.getMetrics(m)
 
 	}
 
@@ -162,14 +206,14 @@ func main() {
 		var passZero int
 
 		for {
-			time.Sleep(3 * time.Second)
+			time.Sleep(5 * time.Second)
 
 			if passZero > 0 {
 				// After each change, wait some time so that it have time to
 				// be reflected in metrics
 
 				fmt.Printf("Doing setCharge 0 to keep current values\n")
-				err = setCharge(c, 0, m.solar)
+				err = c.setCharge(0, m.solar)
 
 				if err != nil {
 					fmt.Printf("setCharge failed: %v", err)
@@ -198,29 +242,36 @@ func main() {
 				continue
 			}
 
-			passCharge := m.grid - m.battery
-			if passCharge < -750 {
-				fmt.Printf("Skipping because we're interferring with battery: grid %d, Solar production: %d price: %g battery: %d\n",
-					m.grid, m.solar, m.sellprice, m.battery)
-				continue
+			activeCharge, err := c.getCurrentCharge()
+			if err != nil {
+				activeCharge = 0
 			}
 
-			// After this, don't do anything for a while
-			passZero = 15
+			nonChargingLoad := m.load - activeCharge
+			remainingEffect := m.solar - nonChargingLoad - activeCharge
 
-			fmt.Printf("Passing along grid export: %d, Solar production: %d, price: %g, battery: %d\n",
-				m.grid, m.solar, m.sellprice, m.battery)
-			err = setCharge(c, -passCharge, m.solar)
+			// if passCharge < -750 {
+			// 	fmt.Printf("Skipping because we're interferring with battery: grid %d, Solar production: %d price: %g battery: %d\n",
+			// 		m.grid, m.solar, m.sellprice, m.battery)
+			// 	continue
+			// }
+
+			// After this, don't do anything for a while
+			// passZero = 15
+
+			fmt.Printf("Passing along grid export: %d, Solar production: %d, price: %g, battery: %d, activeCharge: %d, nonCharging %d, remainingEffect %d\n",
+				m.grid, m.solar, m.sellprice, m.battery, activeCharge, nonChargingLoad, remainingEffect)
+			err = c.setCharge(-remainingEffect, m.solar)
 
 			if err != nil {
-				fmt.Printf("setCharge failed: %v", err)
+				fmt.Printf("setCharge failed: %v\n", err)
 			}
 		}
 	}()
 
 	for {
 		time.Sleep(1 * time.Second)
-		err := getMetrics(c, m)
+		err := c.getMetrics(m)
 
 		if err != nil {
 			fmt.Printf("error while getting metrics: %v\n", err)
