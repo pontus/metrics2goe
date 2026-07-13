@@ -29,6 +29,7 @@ type config struct {
 	CarSOCMax     int64         `yaml:"carsocmax"`
 	CarSOCPause   time.Duration `yaml:"carsocpause"`
 	Interval      time.Duration `yaml:"interval"`
+	Voltage       int64         `yaml:"voltage"`
 	once          sync.Once
 	httpClient    *http.Client
 	logger        *log.Logger
@@ -228,50 +229,49 @@ func (c *config) getMetrics(m *metrics) error {
 	return nil
 }
 
-func (c *config) getCurrentCharge() (int64, error) {
+func (c *config) getCurrentGoEState() (nrg, amp, lmo int64, fup bool, spl int64, err error) {
 
 	c.once.Do(func() {
 		c.httpClient = &http.Client{}
 	})
 
-	goURL := fmt.Sprintf("%sapi/status?filter=nrg", c.GoEURL)
+	goURL := fmt.Sprintf("%sapi/status?filter=nrg,amp,lmo,fup,spl3", c.GoEURL)
 
 	req, err := http.NewRequest("GET", goURL, nil)
 	req.Header.Add("Authorization", "Bearer "+c.GoEAPIkey)
 
 	if err != nil {
-		return 0, fmt.Errorf("making of request failed: %v")
+		return 0, 0, 0, false, 0, fmt.Errorf("making of request failed: %v")
 	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("executing of request failed: %v", err)
+		return 0, 0, 0, false, 0, fmt.Errorf("executing of request failed: %v", err)
 	}
 
 	if resp.StatusCode > 299 {
-		return 0, fmt.Errorf("unexpected status code from setting ids: %d",
+		return 0, 0, 0, false, 0, fmt.Errorf("unexpected status code from setting ids: %d",
 			resp.StatusCode)
 	}
 
 	jsonResponse, err := io.ReadAll(resp.Body)
 
 	v := gjson.Get(string(jsonResponse), "nrg").Array()
-	x := v[11]
+	nrg = v[11].Int()
 
-	return x.Int(), nil
+	amp = gjson.Get(string(jsonResponse), "amp").Int()
+	lmo = gjson.Get(string(jsonResponse), "lmo").Int()
+	fup = gjson.Get(string(jsonResponse), "fup").Bool()
+	spl = gjson.Get(string(jsonResponse), "spl3").Int()
+
+	return nrg, amp, lmo, fup, spl, nil
 }
 
-func (c *config) setCharge(charge, pv int64) error {
+func (c *config) goESet(goURL string) error {
 
 	c.once.Do(func() {
 		c.httpClient = &http.Client{}
 	})
-
-	goURL := fmt.Sprintf("%sapi/set?ids=%s", c.GoEURL,
-		url.QueryEscape(
-			fmt.Sprintf("{\"pGrid\": %d, \"pPv\": %d, \"pAkku\": 0}", charge, pv)))
-
-	c.logger.Printf("Setting charge: {\"pGrid\": %d, \"pPv\": %d}\n", charge, pv)
 
 	req, err := http.NewRequest("GET", goURL, nil)
 	req.Header.Add("Authorization", "Bearer "+c.GoEAPIkey)
@@ -292,11 +292,31 @@ func (c *config) setCharge(charge, pv int64) error {
 	c.logger.Printf("\nResponse body was %s\n\n", string(r))
 
 	if resp.StatusCode > 299 {
-		return fmt.Errorf("unexpected status code from setting ids: %d",
+		return fmt.Errorf("unexpected status code from setting: %d",
 			resp.StatusCode)
 	}
 
 	return nil
+}
+
+func (c *config) setEnergyAvailable(charge, pv int64) error {
+	goURL := fmt.Sprintf("%sapi/set?ids=%s", c.GoEURL,
+		url.QueryEscape(
+			fmt.Sprintf("{\"pGrid\": %d, \"pPv\": %d, \"pAkku\": 0}", charge, pv)))
+
+	c.logger.Printf("Setting charge: {\"pGrid\": %d, \"pPv\": %d}\n", charge, pv)
+
+	return c.goESet(goURL)
+}
+
+func (c *config) setCurrent(goodCurrent int64) error {
+
+	goURL := fmt.Sprintf("%sapi/set?amp=%d", c.GoEURL,
+		goodCurrent)
+
+	c.logger.Printf("Setting current: %d", goodCurrent)
+
+	return c.goESet(goURL)
 }
 
 func main() {
@@ -340,7 +360,8 @@ func main() {
 				continue
 			}
 
-			activeCharge, err := c.getCurrentCharge()
+			activeCharge, amp, lmo, fup, spl, err := c.getCurrentGoEState()
+
 			if err != nil {
 				activeCharge = 0
 			}
@@ -350,10 +371,40 @@ func main() {
 
 			c.logger.Printf("Passing along grid export: %d, Solar production: %d, price: %g, battery: %d, activeCharge: %d, nonCharging %d, remainingEffect %d\n",
 				m.grid, m.solar, m.sellprice, m.battery, activeCharge, nonChargingLoad, remainingEffect)
-			err = c.setCharge(-remainingEffect, m.solar)
+			err = c.setEnergyAvailable(-remainingEffect, m.solar)
 
 			if err != nil {
-				c.logger.Printf("setCharge failed: %v\n", err)
+				c.logger.Printf("setEnergyAvailable failed: %v\n", err)
+			}
+
+			if lmo != 4 || fup != true {
+				// We always update availabel energy, but we don't want to mess
+				// with amp if we're not using sun to charge
+				continue
+			}
+
+			// Using solar
+
+			phases := int64(1)
+			if activeCharge+remainingEffect > spl {
+				// 3 phases
+				phases = 3
+			}
+
+			goodCurrent := (activeCharge + remainingEffect) / phases / c.Voltage
+			if amp == goodCurrent {
+				// No need to change anything
+				continue
+			}
+
+			if goodCurrent < 6 {
+				// Doesn't make sense
+				continue
+			}
+
+			err = c.setCurrent(goodCurrent)
+			if err != nil {
+				c.logger.Printf("setEnergyAvailable failed: %v\n", err)
 			}
 		}
 	}()
