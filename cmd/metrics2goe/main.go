@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	movingaverage "github.com/cdzombak/golang-moving-average"
 	"github.com/tidwall/gjson"
 	"gopkg.in/yaml.v3"
 )
@@ -20,19 +21,21 @@ var LOGFILENAME string = "metrics2goe.log"
 
 // var possibleEffects []int64 = {6*230, 6*3*230, 8*}
 type config struct {
-	VMURL         string        `yaml:"VMURL"`
-	GoEURL        string        `yaml:"GoeURL"`
-	GoEAPIkey     string        `yaml:"GoeAPIkey"`
-	SellPrice     float64       `yaml:"sellprice"`
-	HouseSOCMin   int64         `yaml:"housesocmin"`
-	HouseSOCPause time.Duration `yaml:"housesocpause"`
-	CarSOCMax     int64         `yaml:"carsocmax"`
-	CarSOCPause   time.Duration `yaml:"carsocpause"`
-	Interval      time.Duration `yaml:"interval"`
-	Voltage       int64         `yaml:"voltage"`
-	once          sync.Once
-	httpClient    *http.Client
-	logger        *log.Logger
+	VMURL              string        `yaml:"VMURL"`
+	GoEURL             string        `yaml:"GoeURL"`
+	GoEAPIkey          string        `yaml:"GoeAPIkey"`
+	SellPrice          float64       `yaml:"sellprice"`
+	HouseSOCMin        int64         `yaml:"housesocmin"`
+	HouseSOCPause      time.Duration `yaml:"housesocpause"`
+	CarSOCMax          int64         `yaml:"carsocmax"`
+	CarSOCPause        time.Duration `yaml:"carsocpause"`
+	Interval           time.Duration `yaml:"interval"`
+	Voltage            int64         `yaml:"voltage"`
+	once               sync.Once
+	httpClient         *http.Client
+	logger             *log.Logger
+	MinWaitPhaseSwitch time.Duration `yaml:"minwaitphaseswitch"`
+	averagewindowsize  int64         `yaml:"averagewindowsize"`
 }
 
 type metrics struct {
@@ -159,6 +162,13 @@ func readConfig() *config {
 		panic("bye")
 	}
 
+	if c.averagewindowsize == 0 {
+		c.averagewindowsize = 100
+	}
+	if c.MinWaitPhaseSwitch == 0 {
+		c.MinWaitPhaseSwitch = 15 * time.Minute
+	}
+
 	return &c
 }
 
@@ -229,13 +239,13 @@ func (c *config) getMetrics(m *metrics) error {
 	return nil
 }
 
-func (c *config) getCurrentGoEState() (nrg, amp, lmo int64, fup bool, spl int64, err error) {
+func (c *config) getCurrentGoEState() (nrg, amp, lmo int64, fup bool, psm int64, err error) {
 
 	c.once.Do(func() {
 		c.httpClient = &http.Client{}
 	})
 
-	goURL := fmt.Sprintf("%sapi/status?filter=nrg,amp,lmo,fup,spl3", c.GoEURL)
+	goURL := fmt.Sprintf("%sapi/status?filter=nrg,amp,lmo,fup,psm", c.GoEURL)
 
 	req, err := http.NewRequest("GET", goURL, nil)
 	req.Header.Add("Authorization", "Bearer "+c.GoEAPIkey)
@@ -262,9 +272,10 @@ func (c *config) getCurrentGoEState() (nrg, amp, lmo int64, fup bool, spl int64,
 	amp = gjson.Get(string(jsonResponse), "amp").Int()
 	lmo = gjson.Get(string(jsonResponse), "lmo").Int()
 	fup = gjson.Get(string(jsonResponse), "fup").Bool()
-	spl = gjson.Get(string(jsonResponse), "spl3").Int()
 
-	return nrg, amp, lmo, fup, spl, nil
+	psm = gjson.Get(string(jsonResponse), "psm").Int()
+
+	return nrg, amp, lmo, fup, psm, nil
 }
 
 func (c *config) goESet(goURL string) error {
@@ -309,6 +320,19 @@ func (c *config) setEnergyAvailable(charge, pv int64) error {
 	return c.goESet(goURL)
 }
 
+func (c *config) setPhases(numPhases int64) error {
+
+	phaseNum := 1
+	if numPhases == 3 {
+		phaseNum = 2
+	}
+
+	goURL := fmt.Sprintf("%sapi/set?psm=%d", c.GoEURL, phaseNum)
+
+	c.logger.Printf("Setting phases")
+	return c.goESet(goURL)
+}
+
 func (c *config) setCurrent(goodCurrent int64) error {
 
 	goURL := fmt.Sprintf("%sapi/set?amp=%d", c.GoEURL,
@@ -324,6 +348,8 @@ func main() {
 	c.logger = log.New(&rotatingWriter{}, "", log.LstdFlags)
 	c.logger.Printf("metrics2goe starting")
 
+	c.logger.Printf("Config: %v", c)
+
 	m := &metrics{}
 
 	err := c.getMetrics(m)
@@ -331,6 +357,10 @@ func main() {
 		err = c.getMetrics(m)
 
 	}
+
+	var lastSwitchedPhase time.Time
+
+	effectAverages := movingaverage.New(movingaverage.Options{Window: int(c.averagewindowsize)})
 
 	go func() {
 		for {
@@ -360,7 +390,7 @@ func main() {
 				continue
 			}
 
-			activeCharge, amp, lmo, fup, spl, err := c.getCurrentGoEState()
+			activeCharge, amp, lmo, fup, psm, err := c.getCurrentGoEState()
 
 			if err != nil {
 				activeCharge = 0
@@ -368,6 +398,7 @@ func main() {
 
 			nonChargingLoad := m.load - activeCharge
 			remainingEffect := m.solar - nonChargingLoad - activeCharge
+			effectAverages.Add(float64(remainingEffect + activeCharge))
 
 			c.logger.Printf("Passing along grid export: %d, Solar production: %d, price: %g, battery: %d, activeCharge: %d, nonCharging %d, remainingEffect %d\n",
 				m.grid, m.solar, m.sellprice, m.battery, activeCharge, nonChargingLoad, remainingEffect)
@@ -385,10 +416,44 @@ func main() {
 
 			// Using solar
 
-			phases := int64(1)
-			if activeCharge+remainingEffect > spl {
+			phases := int64(0)
+			if psm == 1 {
+				phases = 1
+			}
+			if psm == 2 {
 				// 3 phases
 				phases = 3
+			}
+
+			var goodPhases int64
+			if effectAverages.Avg() > float64(3*c.Voltage*6)*1.1 {
+				goodPhases = 3
+			} else {
+				goodPhases = 1
+			}
+
+			maySwitchPhase := lastSwitchedPhase.Before(time.Now().Add(-c.MinWaitPhaseSwitch))
+
+			if maySwitchPhase && goodPhases != phases {
+				// Phase switch *possible*
+
+				err = c.setPhases(phases)
+				if err != nil {
+					c.logger.Printf("setPhases failed: %v\n", err)
+					continue
+				}
+
+				phases = goodPhases
+				lastSwitchedPhase = time.Now()
+			}
+
+			if phases == 0 {
+				c.logger.Printf("phases is 0")
+				c.logger.Printf("ls: %v", lastSwitchedPhase)
+				c.logger.Printf("time now: %v", time.Now())
+				c.logger.Printf("switch allowed: %v",
+					lastSwitchedPhase.Add(c.MinWaitPhaseSwitch))
+				c.logger.Printf("psm: %v, phases: %v, goodphases: %v mayswitch: %v", psm, phases, goodPhases, maySwitchPhase)
 			}
 
 			goodCurrent := (activeCharge + remainingEffect) / phases / c.Voltage
@@ -397,7 +462,7 @@ func main() {
 				continue
 			}
 
-			if goodCurrent < 6 {
+			if goodCurrent < 6 || goodCurrent > 16 {
 				// Doesn't make sense
 				continue
 			}
