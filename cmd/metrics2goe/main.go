@@ -447,15 +447,6 @@ func main() {
 				lastSwitchedPhase = time.Now()
 			}
 
-			if phases == 0 {
-				c.logger.Printf("phases is 0")
-				c.logger.Printf("ls: %v", lastSwitchedPhase)
-				c.logger.Printf("time now: %v", time.Now())
-				c.logger.Printf("switch allowed: %v",
-					lastSwitchedPhase.Add(c.MinWaitPhaseSwitch))
-				c.logger.Printf("psm: %v, phases: %v, goodphases: %v mayswitch: %v", psm, phases, goodPhases, maySwitchPhase)
-			}
-
 			goodCurrent := (activeCharge + remainingEffect) / phases / c.Voltage
 			if amp == goodCurrent {
 				// No need to change anything
